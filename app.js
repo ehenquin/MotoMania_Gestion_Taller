@@ -1609,7 +1609,8 @@ function cashRange(filter) {
   return { start, end };
 }
 function cashRecords(filter = state.cashFilter) {
-  const { start, end } = cashRange(filter);
+  const { start, end, valid } = cashEconomicRange(filter);
+  if (!valid) return [];
   const ordersById = new Map(
     (state.db.Ordenes_Trabajo || []).map((order) => [order.IDOrden, order]),
   );
@@ -1650,10 +1651,10 @@ function cashRecords(filter = state.cashFilter) {
   return [...unique.values()]
     .filter((record) => Number.isFinite(record.Importe) && record.Importe > 0)
     .filter((record) => {
-      const date = cashDate(record.Fecha);
+      const date = cashEconomicDate(record.Fecha);
       return date && date >= start && date <= end;
     })
-    .sort((a, b) => cashDate(b.Fecha) - cashDate(a.Fecha));
+    .sort((a, b) => cashEconomicDate(b.Fecha) - cashEconomicDate(a.Fecha));
 }
 function cashSummary(records) {
   const summary = { payment: 0, manualIncome: 0, expense: 0, byMedium: {} };
@@ -1670,9 +1671,9 @@ function cashSummary(records) {
   return summary;
 }
 function cashDateLabel(value) {
-  const date = cashDate(value);
+  const date = cashEconomicDate(value);
   return date
-    ? date.toLocaleString("es-AR", { dateStyle: "short", timeStyle: "short" })
+    ? date.toLocaleString("es-AR", { dateStyle: "short", timeStyle: "short", timeZone: "America/Argentina/Buenos_Aires" })
     : "Fecha inválida";
 }
 function cashRecordCard(record) {
@@ -1707,36 +1708,174 @@ function cashRecordCard(record) {
   const observation = record.Observaciones || record.Observacion || "";
   return `<article class="cash-row ${isExpense ? "is-expense" : "is-income"}"><div class="cash-row-main"><div><span class="badge cash-badge ${record.source === "payment" ? "cash-payment" : ""}">${esc(record.source === "payment" ? "Cobro de orden" : record.Tipo)}</span><strong>${esc(title)}</strong></div><b class="${isExpense ? "negative" : "positive"}">${isExpense ? "−" : "+"}${money(record.Importe)}</b></div>${detailLines.length ? `<dl class="cash-row-info">${detailLines.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>` : ""}${observation ? `<p class="cash-row-note">${esc(observation)}</p>` : ""}<div class="cash-row-meta"><span>${esc(cashDateLabel(record.Fecha))}</span><span>${esc(record.Medio || "Sin medio")}</span></div>${order || record.source === "payment" ? `<div class="cash-row-actions">${order ? `<button class="ghost" type="button" data-cash-order="${esc(order.IDOrden)}">Ver orden</button>` : ""}${record.source === "payment" ? `<button class="ghost" type="button" data-cash-edit-payment="${esc(record.IDPago)}">Editar cobro</button><button class="danger-button" type="button" data-cash-cancel-payment="${esc(record.IDPago)}">Anular</button>` : ""}</div>` : ""}</article>`;
 }
+// Caja: fechas civiles argentinas, independientes de la zona del dispositivo.
+function cashEconomicDate(value) {
+  if (value === null || value === undefined || value === "") return null;
+  let text = String(value).trim();
+  const civil = text.match(/^(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?)?$/);
+  if (civil) {
+    const day = new Date(civil[1] + "T00:00:00Z");
+    if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== civil[1]) return null;
+    text += text.length === 10 ? "T00:00:00-03:00" : "-03:00";
+  }
+  const date = new Date(text);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+function cashDay(value = new Date()) {
+  const date = cashEconomicDate(value);
+  if (!date) return "";
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Argentina/Buenos_Aires", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(date);
+  const part = (type) => parts.find((p) => p.type === type).value;
+  return part("year") + "-" + part("month") + "-" + part("day");
+}
+function cashShiftDay(day, offset) {
+  const date = new Date(day + "T12:00:00Z");
+  date.setUTCDate(date.getUTCDate() + offset);
+  return date.toISOString().slice(0, 10);
+}
+function cashMonth(day, offset = 0) {
+  const date = new Date(day.slice(0, 7) + "-01T12:00:00Z");
+  date.setUTCMonth(date.getUTCMonth() + offset);
+  const start = date.toISOString().slice(0, 10);
+  date.setUTCMonth(date.getUTCMonth() + 1);
+  date.setUTCDate(0);
+  return { start, end: date.toISOString().slice(0, 10) };
+}
+function cashEconomicRange(filter, now = new Date()) {
+  const today = cashDay(now);
+  let from = today, to = today;
+  const month = cashMonth(today);
+  switch (filter.period) {
+    case "yesterday": from = to = cashShiftDay(today, -1); break;
+    case "week":
+    case "previousWeek": {
+      const weekday = new Date(today + "T12:00:00Z").getUTCDay();
+      from = cashShiftDay(today, -((weekday + 6) % 7) - (filter.period === "previousWeek" ? 7 : 0));
+      to = cashShiftDay(from, 6); break;
+    }
+    case "month": from = month.start; to = month.end; break;
+    case "previousMonth": ({ start: from, end: to } = cashMonth(today, -1)); break;
+    case "year": from = today.slice(0, 4) + "-01-01"; to = today.slice(0, 4) + "-12-31"; break;
+    case "custom": from = filter.start; to = filter.end; break;
+  }
+  const start = cashEconomicDate(from), last = cashEconomicDate(to);
+  const valid = Boolean(start && last && start <= last);
+  return { from, to, start: valid ? start : null, end: valid ? new Date(last.getTime() + 86400000 - 1) : null, valid };
+}
+function cashWorkSummary(filter) {
+  const range = cashEconomicRange(filter);
+  const result = { orders: 0, services: 0, parts: 0, unclassified: 0, discounts: 0, total: 0, due: 0, credit: 0, cancelled: 0, cost: 0 };
+  for (const order of state.db.Ordenes_Trabajo || []) {
+    const date = cashEconomicDate(order.FechaIngreso);
+    if (!range.valid || !date || date < range.start || date > range.end) continue;
+    if (order.Estado === "Cancelada") { result.cancelled++; continue; }
+    const current = orderFinancialSummary(order.IDOrden);
+    result.orders++;
+    for (const field of ["services", "parts", "unclassified", "total"]) result[field] += current[field];
+    result.discounts += current.discount;
+    result.due += Math.max(0, current.due);
+    result.credit += Math.max(0, -current.due);
+    // El esquema Detalle_Trabajo no conserva Costo ni IDRepuesto.
+    if ((state.db.Detalle_Trabajo || []).some((item) => item.IDOrden === order.IDOrden && item.Tipo === "Repuesto")) result.cost = null;
+  }
+  result.margin = result.cost === null ? null : result.total - result.cost;
+  return result;
+}
+function cashEconomics(filter) {
+  const records = cashRecords(filter), flow = cashSummary(records), work = cashWorkSummary(filter);
+  const sumCategory = (category) => records.filter((r) => r.Tipo === "Egreso" && r.Categoria === category).reduce((sum, r) => sum + r.Importe, 0);
+  const purchases = sumCategory("Compra de repuestos"), withdrawals = sumCategory("Retiro");
+  const otherExpenses = flow.expense - purchases - withdrawals;
+  return { ...flow, ...work, purchases, withdrawals, otherExpenses,
+    // Compras pagadas y costo consumido son conceptos diferentes; no se restan dos veces.
+    economic: work.margin === null ? null : work.margin - otherExpenses };
+}
+function cashMetric(label, value, note = "", tone = "") {
+  return '<article class="cash-stat ' + tone + '"><small>' + esc(label) + '</small><b>' + (value === null ? 'No disponible' : money(value)) + '</b><span>' + esc(note) + '</span></article>';
+}
+function cashMonthLabel(day) {
+  return new Intl.DateTimeFormat("es-AR", { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(day.slice(0, 7) + "-01T12:00:00Z"));
+}
+function cashComparison(anchor, equalDays, today = cashDay()) {
+  const current = cashMonth(anchor), previous = cashMonth(anchor, -1);
+  const partial = anchor.slice(0, 7) === today.slice(0, 7) && today < current.end;
+  if (partial) {
+    current.end = today;
+    if (equalDays) previous.end = previous.start.slice(0, 8) + String(Math.min(Number(today.slice(8)), Number(previous.end.slice(8)))).padStart(2, "0");
+  }
+  return { current, previous, partial, a: cashEconomics({ period: "custom", ...current }), b: cashEconomics({ period: "custom", ...previous }) };
+}
+function cashDelta(current, previous, count = false) {
+  if (current === null || previous === null) return 'No disponible';
+  const delta = current - previous;
+  const percent = previous === 0 ? (current === 0 ? '0 %' : 'sin base porcentual') : new Intl.NumberFormat("es-AR", { maximumFractionDigits: 1 }).format(delta / Math.abs(previous) * 100) + ' %';
+  return '<strong class="' + (delta < 0 ? 'negative' : 'positive') + '">' + (delta > 0 ? '+' : '') + (count ? delta : money(delta)) + '</strong><small>' + percent + '</small>';
+}
+function cashChart(title, rows, field) {
+  const max = Math.max(1, ...rows.map((r) => Math.abs(r.data[field] || 0)));
+  return '<article class="panel cash-chart"><h3>' + esc(title) + '</h3><div class="cash-bars">' + rows.map((r) => {
+    const value = r.data[field];
+    return '<div class="cash-bar-row"><span>' + esc(/^\d{4}-\d{2}/.test(r.month) ? r.month.slice(0, 7) : r.month) + '</span><div class="cash-bar-track" aria-hidden="true"><i class="' + (value < 0 ? 'negative-bar' : '') + '" style="width:' + (Math.abs(value || 0) / max * 100) + '%"></i></div><b>' + (value === null ? 'Sin dato' : money(value)) + '</b></div>';
+  }).join('') + '</div></article>';
+}
+function cashHistory(range) {
+  const anchor = range.to, months = state.cashHistoryMonths || 6;
+  const rows = Array.from({ length: months }, (_, i) => {
+    const month = cashMonth(anchor, i - months + 1);
+    return { month: month.start, data: cashEconomics({ period: "custom", ...month }) };
+  });
+  const cmp = cashComparison(anchor, state.cashEqualDays !== false);
+  const comparisonFields = [['Ingresos reales', 'income'], ['Costo de repuestos', 'cost'], ['Mano de obra bruta', 'services'], ['Resultado económico orientativo', 'economic'], ['Resultado de caja', 'net'], ['Órdenes ingresadas', 'orders']];
+  const columns = [['Trabajos', 'orders'], ['Total cobrado', 'payment'], ['Mano de obra bruta', 'services'], ['Repuestos facturados', 'parts'], ['Costo de repuestos', 'cost'], ['Otros egresos', 'otherExpenses'], ['Resultado de caja', 'net'], ['Pendiente actual', 'due']];
+  return '<section class="cash-history"><div class="toolbar"><div><h2>3. Historial económico y comparaciones</h2><p>Meses calendario hasta ' + esc(cashMonthLabel(anchor)) + '. La ventana histórica termina en el mes de la fecha hasta del filtro; incluye meses anteriores al período.</p></div><label>Ventana histórica<select id="cashHistoryMonths"><option value="6" ' + (months === 6 ? 'selected' : '') + '>6 meses</option><option value="12" ' + (months === 12 ? 'selected' : '') + '>12 meses</option></select></label></div><div class="cash-history-table"><table><thead><tr><th>Mes y año</th>' + columns.map(([label]) => '<th>' + label + '</th>').join('') + '</tr></thead><tbody>' + rows.slice().reverse().map((r) => '<tr><td data-label="Mes"><button class="ghost" data-cash-month="' + r.month + '">' + esc(cashMonthLabel(r.month)) + '</button></td>' + columns.map(([label, field]) => '<td data-label="' + label + '">' + (r.data[field] === null ? 'No disponible' : field === 'orders' ? r.data[field] : money(r.data[field])) + '</td>').join('') + '</tr>').join('') + '</tbody></table></div><p class="muted">Trabajos por FechaIngreso; excluye órdenes canceladas. Pendientes calculados con todos los cobros vigentes a hoy: no son una foto del cierre mensual. Los meses se recalculan con los registros actuales.</p><div class="cash-chart-grid">' + cashChart('Ingresos reales mensuales', rows, 'income') + cashChart('Costo histórico de repuestos', rows, 'cost') + cashChart('Mano de obra bruta mensual', rows, 'services') + cashChart('Resultado económico orientativo', rows, 'economic') + '</div><section class="panel"><h3>Comparación: ' + esc(cashMonthLabel(anchor)) + ' / ' + esc(cashMonthLabel(cmp.previous.start)) + '</h3><p>' + (cmp.partial ? 'Mes actual parcial. ' : 'Meses calendario. ') + esc(cmp.current.start + ' al ' + cmp.current.end + ' frente a ' + cmp.previous.start + ' al ' + cmp.previous.end) + '</p>' + (cmp.partial ? '<label class="cash-check"><input id="cashEqualDays" type="checkbox" ' + (state.cashEqualDays !== false ? 'checked' : '') + '>Comparar la misma cantidad de días (limitada a la duración del mes anterior)</label>' : '') + '<div class="cash-comparison">' + comparisonFields.map(([label, field]) => '<article><span>' + label + '</span>' + cashDelta(cmp.a[field], cmp.b[field], field === 'orders') + '<small>Actual: ' + (cmp.a[field] === null ? 'N/D' : field === 'orders' ? cmp.a[field] : money(cmp.a[field])) + ' · Anterior: ' + (cmp.b[field] === null ? 'N/D' : field === 'orders' ? cmp.b[field] : money(cmp.b[field])) + '</small></article>').join('') + '</div></section></section>';
+}
 function cashDashboard() {
-  const records = cashRecords(),
-    summary = cashSummary(records),
-    filter = state.cashFilter;
-  const mediums = Object.entries(summary.byMedium).sort(([a], [b]) =>
-    a.localeCompare(b, "es"),
-  );
-  $("#content").innerHTML =
-    `<div class="toolbar cash-toolbar"><div><h2>Caja simple</h2><p class="muted">Cobros de órdenes y movimientos manuales. El resultado no representa ganancia contable.</p></div><div class="cash-actions"><button data-cash-add="Ingreso">+ Registrar ingreso</button><button class="ghost" data-cash-add="Egreso">− Registrar egreso</button></div></div><section class="cash-filters panel"><label>Período<select id="cashPeriod"><option value="today" ${filter.period === "today" ? "selected" : ""}>Hoy</option><option value="week" ${filter.period === "week" ? "selected" : ""}>Esta semana</option><option value="month" ${filter.period === "month" ? "selected" : ""}>Este mes</option><option value="custom" ${filter.period === "custom" ? "selected" : ""}>Rango personalizado</option></select></label><label class="cash-custom" ${filter.period === "custom" ? "" : "hidden"}>Desde<input id="cashStart" type="date" value="${esc(filter.start)}"></label><label class="cash-custom" ${filter.period === "custom" ? "" : "hidden"}>Hasta<input id="cashEnd" type="date" value="${esc(filter.end)}"></label></section><section class="cash-stats"><article class="cash-stat income"><small>Ingresos del período</small><b>${money(summary.income)}</b><span>${money(summary.payment)} cobros · ${money(summary.manualIncome)} manuales</span></article><article class="cash-stat expense"><small>Egresos del período</small><b>${money(summary.expense)}</b><span>Gastos y retiros manuales</span></article><article class="cash-stat net"><small>Resultado neto</small><b>${money(summary.net)}</b><span>Ingresos menos egresos</span></article></section><section class="panel cash-mediums"><div class="toolbar"><h2>Flujo neto por medio</h2><small class="muted">Efectivo registrado, sin saldo de apertura.</small></div><div class="cash-medium-list">${mediums.map(([medium, amount]) => `<div><span>${esc(medium)}</span><b class="${amount < 0 ? "negative" : ""}">${money(amount)}</b></div>`).join("") || '<p class="muted">No hay movimientos para este período.</p>'}</div></section><section class="toolbar"><div><h2>Movimientos</h2><p class="muted">${records.length} movimiento${records.length === 1 ? "" : "s"} en el período.</p></div></section><section class="cash-list">${records.map(cashRecordCard).join("") || '<div class="empty">No hay cobros ni movimientos en el período seleccionado.</div>'}</section>`;
+  if (!isAdmin()) return;
+  const filter = state.cashFilter, range = cashEconomicRange(filter);
+  const periods = [['today', 'Hoy'], ['yesterday', 'Ayer'], ['week', 'Esta semana'], ['previousWeek', 'Semana anterior'], ['month', 'Este mes'], ['previousMonth', 'Mes anterior'], ['year', 'Este año'], ['custom', 'Período personalizado']];
+  const records = cashRecords(), summary = cashEconomics(filter);
+  const mediums = Object.entries(summary.byMedium).sort(([a], [b]) => a.localeCompare(b, 'es'));
+  const filters = '<section class="cash-filters panel"><label>Período<select id="cashPeriod">' + periods.map(([value, label]) => '<option value="' + value + '" ' + (filter.period === value ? 'selected' : '') + '>' + label + '</option>').join('') + '</select></label><label ' + (filter.period === 'custom' ? '' : 'hidden') + '>Desde<input id="cashStart" type="date" value="' + esc(filter.start) + '"></label><label ' + (filter.period === 'custom' ? '' : 'hidden') + '>Hasta<input id="cashEnd" type="date" value="' + esc(filter.end) + '"></label><p>' + (range.valid ? esc(range.from + ' al ' + range.to) + ' · Hora de Argentina' : 'Completá ambas fechas y verificá que desde no sea posterior a hasta.') + '</p></section>';
+  $('#content').innerHTML = '<div class="cash-economic"><div class="toolbar cash-toolbar"><div><h2>Caja y control económico</h2><p>Cobros reales separados de los valores de las órdenes.</p></div><div class="cash-actions"><button data-cash-add="Ingreso">+ Registrar ingreso</button><button class="ghost" data-cash-add="Egreso">− Registrar egreso</button></div></div>' + filters + (range.valid ? '<section><h2>1. Resumen económico</h2><h3>Caja real</h3><div class="cash-economic-grid">' +
+    cashMetric('Total cobrado de órdenes', summary.payment, 'Pagos vigentes por fecha de cobro', 'income') +
+    cashMetric('Otros ingresos', summary.manualIncome, 'Incluye aportes; no son ventas', 'income') +
+    cashMetric('Egresos efectivamente realizados', summary.expense, 'Incluye compras, gastos y retiros', 'expense') +
+    cashMetric('Resultado de caja', summary.net, 'Cobros + ingresos manuales − egresos', summary.net < 0 ? 'expense' : 'income') +
+    cashMetric('Compras de repuestos pagadas', summary.purchases, 'Solo categoría Compra de repuestos', 'expense') +
+    cashMetric('Otros egresos del taller', summary.otherExpenses, 'Excluye compras identificadas y retiros', 'expense') +
+    cashMetric('Retiros', summary.withdrawals, 'Salida de caja; no gasto operativo', 'expense') +
+    '</div><h3>Resumen económico de trabajos</h3><p>Órdenes por fecha de ingreso, no por fecha de terminación ni comprobante fiscal. Mano de obra y repuestos antes del descuento global. ' + summary.orders + ' órdenes incluidas; ' + summary.cancelled + ' canceladas excluidas (sus cobros vigentes permanecen en Caja).</p><div class="cash-economic-grid">' +
+    cashMetric('Mano de obra facturada / bruta', summary.services, 'Subtotal de conceptos Servicio') +
+    cashMetric('Repuestos facturados / venta', summary.parts, 'Subtotal de conceptos Repuesto') +
+    cashMetric('Otros conceptos', summary.unclassified, 'No se atribuyen a mano de obra') +
+    cashMetric('Descuentos', summary.discounts, 'Globales, sin distribuir por concepto') +
+    cashMetric('Total neto de trabajos', summary.total, 'Conceptos menos descuento; mínimo cero por orden') +
+    cashMetric('Pendiente actual de cobro', summary.due, 'De estas órdenes; usa todos sus pagos vigentes') +
+    cashMetric('Saldos a favor', summary.credit, 'Sobrepagos, sin compensar deudas de otras órdenes') +
+    cashMetric('Costo de adquisición de repuestos', summary.cost, 'No existe costo histórico por concepto') +
+    cashMetric('Margen después del costo', summary.margin, 'Total neto de trabajos − costo histórico') +
+    cashMetric('Resultado económico orientativo', summary.economic, 'Margen − otros egresos; no es ganancia contable', summary.economic === null ? '' : summary.economic < 0 ? 'expense' : 'income') +
+    '</div><aside class="panel cash-data-note"><strong>Alcance de los datos</strong><p>El catálogo tiene Costo y PrecioVenta actuales, pero las órdenes solo guardan el valor de venta. Cuando hay repuestos, el costo histórico, el margen y el resultado económico no están disponibles. Nunca se reemplaza el costo por el precio de venta.</p><p>Las compras pagadas ya están incluidas una sola vez en egresos. Los gastos históricos en Insumos u Otras categorías no permiten identificar compras de repuestos: no se reclasifican automáticamente. El resultado económico es orientativo, combina trabajos ingresados y otros egresos pagados; no contempla devengamientos ni inventario.</p><p>Mano de obra = total bruto de conceptos − repuestos − otros conceptos. El descuento global se informa aparte. Los cobros parciales no se distribuyen artificialmente entre mano de obra y repuestos.</p></aside></section><section><h2>2. Movimientos de caja</h2><section class="panel cash-mediums"><h3>Flujo neto por medio</h3><p>Sin saldo de apertura.</p><div class="cash-medium-list">' + mediums.map(([medium, amount]) => '<div><span>' + esc(medium) + '</span><b class="' + (amount < 0 ? 'negative' : 'positive') + '">' + money(amount) + '</b></div>').join('') + '</div></section>' + cashChart('Distribución de ingresos y egresos del período', [{ month: 'Cobros', data: { value: summary.payment } }, { month: 'Otros ingresos', data: { value: summary.manualIncome } }, { month: 'Compras', data: { value: -summary.purchases } }, { month: 'Otros egresos', data: { value: -summary.otherExpenses } }, { month: 'Retiros', data: { value: -summary.withdrawals } }], 'value') + '<p>' + records.length + ' movimientos en el período.</p><div class="cash-list">' + (records.map(cashRecordCard).join('') || '<div class="empty">No hay movimientos en este período.</div>') + '</div></section>' + cashHistory(range) : '<p role="status">Seleccioná un período válido para consultar los datos.</p>') + '</div>';
   const updateFilter = () => {
-    state.cashFilter.period = $("#cashPeriod").value;
-    state.cashFilter.start = $("#cashStart")?.value || "";
-    state.cashFilter.end = $("#cashEnd")?.value || "";
+    const oldRange = cashEconomicRange(state.cashFilter);
+    const period = $('#cashPeriod').value;
+    state.cashFilter = { period, start: $('#cashStart').value, end: $('#cashEnd').value };
+    if (period === 'custom' && !state.cashFilter.start && !state.cashFilter.end) {
+      state.cashFilter.start = oldRange.from;
+      state.cashFilter.end = oldRange.to;
+    }
     cashDashboard();
   };
-  $("#cashPeriod").onchange = updateFilter;
-  $("#cashStart")?.addEventListener("change", updateFilter);
-  $("#cashEnd")?.addEventListener("change", updateFilter);
-  document.querySelectorAll("[data-cash-add]").forEach((button) => {
-    button.onclick = () => cashForm(button.dataset.cashAdd);
-  });
-  document.querySelectorAll("[data-cash-order]").forEach((button) => {
-    button.onclick = () => orderDetail(button.dataset.cashOrder);
-  });
-  document.querySelectorAll("[data-cash-edit-payment]").forEach((button) => {
-    button.onclick = () => form("Pagos", button.dataset.cashEditPayment);
-  });
-  document.querySelectorAll("[data-cash-cancel-payment]").forEach((button) => {
-    button.onclick = () => cancelPaymentModal(button.dataset.cashCancelPayment);
-  });
+  $('#cashPeriod').onchange = updateFilter;
+  $('#cashStart').onchange = updateFilter;
+  $('#cashEnd').onchange = updateFilter;
+  $('#cashHistoryMonths')?.addEventListener('change', (event) => { state.cashHistoryMonths = Number(event.target.value); cashDashboard(); });
+  $('#cashEqualDays')?.addEventListener('change', (event) => { state.cashEqualDays = event.target.checked; cashDashboard(); });
+  document.querySelectorAll('[data-cash-month]').forEach((button) => { button.onclick = () => { state.cashFilter = { period: 'custom', ...cashMonth(button.dataset.cashMonth) }; cashDashboard(); $('#cashPeriod').focus(); }; });
+  document.querySelectorAll('[data-cash-add]').forEach((button) => { button.onclick = () => cashForm(button.dataset.cashAdd); });
+  document.querySelectorAll('[data-cash-order]').forEach((button) => { button.onclick = () => orderDetail(button.dataset.cashOrder); });
+  document.querySelectorAll('[data-cash-edit-payment]').forEach((button) => { button.onclick = () => form('Pagos', button.dataset.cashEditPayment); });
+  document.querySelectorAll('[data-cash-cancel-payment]').forEach((button) => { button.onclick = () => cancelPaymentModal(button.dataset.cashCancelPayment); });
 }
 function cashAmount(value) {
   const raw = String(value || "")
@@ -1756,12 +1895,14 @@ function cashAmount(value) {
   return Number.isFinite(amount) && amount > 0 ? amount : null;
 }
 function cashForm(type) {
+  if (!isAdmin()) return;
   state.activeOrderId = "";
   state.galleryRequest += 1;
   const categories =
     type === "Ingreso"
       ? ["Aporte", "Otros ingresos"]
       : [
+          "Compra de repuestos",
           "Insumos",
           "Servicios",
           "Herramientas",
@@ -1770,9 +1911,7 @@ function cashForm(type) {
           "Retiro",
           "Otros gastos",
         ];
-  const date = new Date(Date.now() - new Date().getTimezoneOffset() * 60000)
-    .toISOString()
-    .slice(0, 16);
+  const date = new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 16);
   $("#content").innerHTML =
     `<div class="toolbar"><div><h2>Registrar ${type.toLowerCase()}</h2><p class="muted">Movimiento manual. Los cobros de órdenes se registran automáticamente desde Pagos.</p></div><button class="ghost" id="back">Volver a Caja</button></div><form id="cashForm" class="panel"><div class="fields"><label>Tipo<input name="Tipo" value="${type}" readonly></label><label>Categoría<select name="Categoria" required><option value="">Seleccionar…</option>${categories.map((category) => `<option value="${esc(category)}">${esc(category)}</option>`).join("")}</select></label><label>Descripción<input name="Descripcion" required maxlength="250"></label><label>Importe<input name="Importe" type="text" inputmode="decimal" placeholder="0,00" required></label><label>Medio<select name="Medio" required><option value="">Seleccionar…</option>${["Efectivo", "Transferencia", "Débito", "Crédito", "QR"].map((medium) => `<option value="${esc(medium)}">${esc(medium)}</option>`).join("")}</select></label><label>Responsable<input name="Responsable" required maxlength="120"></label><label>Fecha y hora<input name="Fecha" type="datetime-local" value="${date}" required></label></div><button id="cashSubmit" type="submit">Guardar ${type.toLowerCase()}</button></form>`;
   $("#back").onclick = () => {
@@ -1786,7 +1925,7 @@ function cashForm(type) {
     record.Descripcion = record.Descripcion.trim();
     record.Responsable = record.Responsable.trim();
     record.Importe = cashAmount(record.Importe);
-    const selectedDate = new Date(record.Fecha);
+    const selectedDate = cashEconomicDate(record.Fecha);
     if (
       !record.Categoria ||
       !record.Descripcion ||
@@ -1795,7 +1934,7 @@ function cashForm(type) {
       !["Efectivo", "Transferencia", "Débito", "Crédito", "QR"].includes(
         record.Medio,
       ) ||
-      Number.isNaN(selectedDate.getTime())
+      !selectedDate
     ) {
       toast("Revisá los datos del movimiento antes de guardar.");
       return;
@@ -6798,8 +6937,10 @@ async function prepareIndependentBudgetPrint(node) {
     };
     // A small tolerance avoids fractional-pixel rounding at the paper edge.
     const fits = (page) => {
-      const area = page.querySelector(".budget-print-table-area");
-      return area.querySelector("table").getBoundingClientRect().height <= area.getBoundingClientRect().height - 1;
+      const style = getComputedStyle(page);
+      const contentBottom = (page.querySelector(".budget-print-closing") || page.querySelector(".budget-print-table-area")).getBoundingClientRect().bottom;
+      const pageBottom = page.getBoundingClientRect().top + parseFloat(style.maxHeight) - parseFloat(style.paddingBottom);
+      return contentBottom <= pageBottom - 1;
     };
     let page = first;
     for (const row of rows) {
